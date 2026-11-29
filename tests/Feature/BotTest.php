@@ -14,6 +14,7 @@ use App\Telegram\TelegramException;
 use App\Telegram\UpdateHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -188,20 +189,46 @@ class BotTest extends TestCase
         Http::assertSent(fn ($r) => str_contains($r['text'] ?? '', 'Довідник'));
     }
 
-    public function test_invite_shares_the_bot_link_with_a_ready_text(): void
+    public function test_invite_shares_the_bot_link_with_a_ready_text_and_a_qr_code(): void
     {
-        Http::fake(fn () => Http::response(['ok' => true, 'result' => ['message_id' => 60, 'username' => 'zoe_bot']]));
+        Http::fake(fn () => Http::response(['ok' => true, 'result' => ['message_id' => 60, 'username' => 'zoe_bot', 'photo' => [['file_id' => 'small'], ['file_id' => 'qr-id']]]]));
         Chat::query()->create(['telegram_id' => 5, 'type' => 'private'])->subscriptions()->create(['queue' => '1.1']);
         $this->update($this->message(Keyboards::INVITE));
 
+        // The first time the image is uploaded.
         Http::assertSent(function ($r) {
-            $url = $r['reply_markup']['inline_keyboard'][0][0]['url'] ?? '';
+            if (! str_ends_with($r->url(), '/sendPhoto') || ! $r->isMultipart()) {
+                return false;
+            }
+            $parts = array_column($r->data(), 'contents', 'name');
+            $url = json_decode($parts['reply_markup'], true)['inline_keyboard'][0][0]['url'] ?? '';
             parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
 
-            return str_starts_with($url, 'https://t.me/share/url?')
+            return str_starts_with($parts['photo'], "\x89PNG")
+                && $parts['show_caption_above_media'] === '1'
+                && str_contains($parts['caption'], 'QR-код')
+                && str_starts_with($url, 'https://t.me/share/url?')
                 && $query['url'] === 'https://t.me/zoe_bot'
                 && $query['text'] === app(Messages::class)->inviteText();
         });
+
+        // Later only the id given by Telegram is sent.
+        $this->update($this->message(Keyboards::INVITE));
+        Http::assertSent(fn ($r) => str_ends_with($r->url(), '/sendPhoto') && ($r['photo'] ?? null) === 'qr-id');
+        $this->assertCount(1, Http::recorded(fn ($r) => $r->isMultipart()));
+    }
+
+    public function test_invite_uploads_the_qr_code_again_when_telegram_has_lost_it(): void
+    {
+        Cache::forever('invite_qr:https://t.me/zoe_bot', 'lost-id');
+        Http::fake(fn ($r) => ($r['photo'] ?? null) === 'lost-id'
+            ? Http::response(['ok' => false, 'error_code' => 400, 'description' => 'Bad Request: wrong file identifier'], 400)
+            : Http::response(['ok' => true, 'result' => ['message_id' => 60, 'username' => 'zoe_bot', 'photo' => [['file_id' => 'new-id']]]]));
+        Chat::query()->create(['telegram_id' => 5, 'type' => 'private'])->subscriptions()->create(['queue' => '1.1']);
+        $this->update($this->message(Keyboards::INVITE));
+
+        Http::assertSent(fn ($r) => str_ends_with($r->url(), '/sendPhoto') && $r->isMultipart());
+        $this->assertSame('new-id', Cache::get('invite_qr:https://t.me/zoe_bot'));
     }
 
     public function test_start_with_a_parameter_turns_notifications_back_on(): void

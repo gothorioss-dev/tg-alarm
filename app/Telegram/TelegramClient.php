@@ -106,6 +106,27 @@ class TelegramClient
         return $response->body();
     }
 
+    /**
+     * Sends a file from memory; nested parameters are passed as JSON, as multipart requires.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    public function upload(string $method, array $params, string $field, string $contents, string $filename): mixed
+    {
+        $parts = array_map(fn (mixed $value) => is_array($value) ? json_encode($value, JSON_UNESCAPED_UNICODE) : (string) $value, $params);
+
+        try {
+            $response = Http::setHandler($this->handler())
+                ->timeout(60)->connectTimeout(10)
+                ->attach($field, $contents, $filename)
+                ->post($this->url($method), $parts);
+        } catch (ConnectionException $e) {
+            throw $this->connectionError($e);
+        }
+
+        return $this->result($response);
+    }
+
     private function url(string $method): string
     {
         $token = (string) config('telegram.token');

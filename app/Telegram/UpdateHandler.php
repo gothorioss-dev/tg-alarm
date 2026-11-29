@@ -8,6 +8,7 @@ use App\Models\SourceState;
 use App\Monitor\ProcessStatus;
 use App\Schedule\OutageTimeline;
 use App\Schedule\Queues;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -23,7 +24,7 @@ final class UpdateHandler
     /** @var array<int, array{screen: string, message: ?int, due: int, until: int}> replies delayed by a Telegram limit by chat id, time in seconds */
     private array $delayed = [];
 
-    public function __construct(private TelegramClient $telegram, private Messages $messages, private Statistics $statistics, private RateLimiter $limiter, private PressSeries $series, private ProcessStatus $status, private AddressDialog $addresses, private CityRegistry $cities, private Access $access) {}
+    public function __construct(private TelegramClient $telegram, private Messages $messages, private Statistics $statistics, private RateLimiter $limiter, private PressSeries $series, private ProcessStatus $status, private AddressDialog $addresses, private CityRegistry $cities, private Access $access, private InviteQr $qr) {}
 
     /** @param array<string, mixed> $update */
     public function handle(array $update): void
@@ -245,16 +246,48 @@ final class UpdateHandler
             'help' => $this->render($chat, $this->messages->guide($this->access->perks($chat)), null, $messageId),
             'address' => $this->showAddresses($chat, $messageId),
             'address_draft' => $this->showAddressDraft($chat, $messageId),
-            'invite' => $this->showInvite($chat, $messageId),
+            'invite' => $this->showInvite($chat),
             'stats' => $this->render($chat, $this->messages->statistics($this->statistics->collect()), null, $messageId),
         };
     }
 
-    private function showInvite(Chat $chat, ?int $messageId = null): int
+    /** Opened only by the bottom button, so it is always a new message: a photo cannot be edited into text. */
+    private function showInvite(Chat $chat): int
     {
         $this->botLink ??= 'https://t.me/'.$this->telegram->call('getMe')['username'];
+        $key = 'invite_qr:'.$this->botLink;
+        $params = [
+            'chat_id' => $chat->telegram_id,
+            'caption' => $this->messages->invite($this->botLink),
+            'parse_mode' => 'HTML',
+            'show_caption_above_media' => true,
+            'reply_markup' => Keyboards::invite($this->botLink, $this->messages->inviteText()),
+            'disable_notification' => $chat->silent,
+        ];
+        $fileId = Cache::get($key);
 
-        return $this->render($chat, $this->messages->invite($this->botLink), Keyboards::invite($this->botLink, $this->messages->inviteText()), $messageId);
+        if (is_string($fileId)) {
+            try {
+                return (int) ($this->telegram->call('sendPhoto', [...$params, 'photo' => $fileId])['message_id'] ?? 0);
+            } catch (TelegramException $e) {
+                if ($e->getCode() !== 400) {
+                    throw $e;
+                }
+                // Telegram no longer knows the file, so the image is built again.
+            }
+        }
+
+        // The image is built and uploaded once; later it is sent by the id Telegram gave it.
+        $sent = $this->telegram->upload('sendPhoto', $params, 'photo', $this->qr->png($this->botLink), 'invite.png');
+        // The last size is the original one.
+        $photos = $sent['photo'] ?? [];
+        $fileId = end($photos)['file_id'] ?? null;
+
+        if (is_string($fileId)) {
+            Cache::forever($key, $fileId);
+        }
+
+        return (int) ($sent['message_id'] ?? 0);
     }
 
     private function showSchedule(Chat $chat, ?int $messageId = null): int

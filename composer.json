@@ -15,6 +15,8 @@
         "ext-pdo_sqlite": "*",
         "ext-simplexml": "*",
         "ext-zip": "*",
+        "ext-zlib": "*",
+        "chillerlan/php-qrcode": "^6.0",
         "laravel/framework": "^13.17"
     },
     "require-dev": {
