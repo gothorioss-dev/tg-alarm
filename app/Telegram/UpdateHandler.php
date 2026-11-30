@@ -8,6 +8,7 @@ use App\Models\SourceState;
 use App\Monitor\ProcessStatus;
 use App\Schedule\OutageTimeline;
 use App\Schedule\Queues;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -247,7 +248,7 @@ final class UpdateHandler
             'address' => $this->showAddresses($chat, $messageId),
             'address_draft' => $this->showAddressDraft($chat, $messageId),
             'invite' => $this->showInvite($chat),
-            'stats' => $this->render($chat, $this->messages->statistics($this->statistics->collect()), null, $messageId),
+            'stats' => $this->render($chat, $this->messages->statistics($this->statistics->collect(), CarbonImmutable::now()), null, $messageId),
         };
     }
 

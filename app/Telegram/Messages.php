@@ -17,7 +17,11 @@ use App\Schedule\OutageTimeline;
 use App\Sources\SourceRegistry;
 use Carbon\CarbonImmutable;
 
-/** User-facing texts (Ukrainian, Telegram HTML). */
+/**
+ * User-facing texts (Ukrainian, Telegram HTML).
+ *
+ * @phpstan-import-type Stats from Statistics
+ */
 final class Messages
 {
     private const MONTHS = ['січня', 'лютого', 'березня', 'квітня', 'травня', 'червня', 'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'];
@@ -170,8 +174,8 @@ final class Messages
         return 'Графік відключень світла у Запорізькій області: зміни та нагадування для вашої черги. Неофіційний бот.';
     }
 
-    /** @param array{total: int, active: int, new: int, reminders: int, silent: int, queues: array<string, int>, failing: list<string>} $stats */
-    public function statistics(array $stats): string
+    /** @param Stats $stats */
+    public function statistics(array $stats, CarbonImmutable $now): string
     {
         $queues = [];
 
@@ -179,12 +183,27 @@ final class Messages
             $queues[] = "{$queue} — {$count}";
         }
 
+        $cities = count($stats['cities']) > 1
+            ? implode('', array_map(fn ($city, $count) => '  '.e($city)." — {$count}\n", array_keys($stats['cities']), $stats['cities']))
+            : '';
+
+        $sources = array_map(fn (array $source) => ($source['failing'] ? '⚠️ ' : '✅ ').e($source['label']).' — '
+            .($source['succeeded_at'] === null ? 'ще не було' : $this->duration($source['succeeded_at'], $now).' тому'), $stats['sources']);
+
         return "📊 <b>Статистика</b>\n\n"
-            ."Користувачів: <b>{$stats['total']}</b>, отримують: <b>{$stats['active']}</b>\n"
+            ."Отримують: <b>{$stats['active']}</b> з <b>{$stats['total']}</b> (кілька черг: {$stats['several']})\n"
+            ."Не отримують: без черги {$stats['unsubscribed']}, заблокували {$stats['blocked']}\n"
             ."Нових за 7 днів: {$stats['new']}\n"
             ."З нагадуваннями: {$stats['reminders']}, без звуку: {$stats['silent']}\n\n"
             ."<b>Черги</b>\n".($queues === [] ? 'немає' : implode("\n", $queues))."\n\n"
-            .'Джерела: '.($stats['failing'] === [] ? '✅ працюють' : '⚠️ збій — '.e(implode(', ', $stats['failing'])));
+            ."<b>Адреси</b>\n"
+            ."Чатів з адресами: {$stats['address_chats']}, адрес: {$stats['addresses']}\n"
+            .$cities
+            ."Невідомий будинок: {$stats['unknown_houses']}\n\n"
+            .'Пости каналу: '.($stats['posts_failed'] + $stats['posts_pending'] === 0
+                ? '✅ оброблено'
+                : ($stats['posts_failed'] > 0 ? '⚠️ ' : '')."помилок {$stats['posts_failed']}, в черзі {$stats['posts_pending']}")."\n\n"
+            ."<b>Джерела</b>\n".($sources === [] ? 'немає' : implode("\n", $sources));
     }
 
     public function welcomeBack(): string

@@ -2,16 +2,23 @@
 
 namespace Tests\Feature;
 
+use App\Models\Address;
+use App\Models\ChannelPost;
 use App\Models\Chat;
+use App\Models\City;
 use App\Models\Delivery;
+use App\Models\SourceState;
+use App\Models\Street;
 use App\Telegram\DeliveryChannel;
 use App\Telegram\DeliveryCleanup;
 use App\Telegram\DeliverySender;
 use App\Telegram\Keyboards;
 use App\Telegram\Messages;
+use App\Telegram\Statistics;
 use App\Telegram\TelegramClient;
 use App\Telegram\TelegramException;
 use App\Telegram\UpdateHandler;
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
@@ -348,10 +355,39 @@ class BotTest extends TestCase
 
         $this->update($this->message(Keyboards::STATISTICS, 'private', 999));
         Http::assertSent(fn ($r) => ($r['chat_id'] ?? 0) === 999
-            && str_contains($r['text'] ?? '', 'Користувачів: <b>4</b>, отримують: <b>2</b>')
+            && str_contains($r['text'] ?? '', 'Отримують: <b>2</b> з <b>4</b> (кілька черг: 1)')
+            && str_contains($r['text'], 'Не отримують: без черги 1, заблокували 1')
             && str_contains($r['text'], 'без звуку: 1')
             && str_contains($r['text'], "1.1 — 1\n5.2 — 2\n")
-            && ! str_contains($r['text'], '2.1'));
+            && ! str_contains($r['text'], '2.1')
+            && str_contains($r['text'], "Чатів з адресами: 0, адрес: 0\nНевідомий будинок: 0")
+            && str_contains($r['text'], 'Пости каналу: ✅ оброблено')
+            && str_contains($r['text'], '✅ сайт Запоріжжяобленерго — ще не було'));
+    }
+
+    public function test_statistics_show_addresses_posts_and_sources(): void
+    {
+        $this->fake();
+        $this->freezeSecond();
+        $chats = array_map(fn (int $id) => Chat::query()->create(['telegram_id' => $id, 'type' => 'private']), [5, 6]);
+        foreach (['zaporizhzhia' => [[5, true], [5, false], [6, null]], 'other' => [[6, false]]] as $code => $addresses) {
+            $city = City::query()->create(['code' => $code]);
+            $street = Street::query()->create(['city_id' => $city->id, 'name' => 'Street', 'key' => 'street']);
+            foreach ($addresses as $i => [$id, $known]) {
+                Address::query()->create(['chat_id' => $chats[$id - 5]->id, 'city_id' => $city->id, 'street_id' => $street->id, 'house' => "{$i}", 'house_key' => "{$i}", 'house_known' => $known]);
+            }
+            foreach ([ChannelPost::FAILED, ChannelPost::PENDING, ChannelPost::DONE] as $i => $status) {
+                ChannelPost::query()->create(['city_id' => $city->id, 'message_id' => $i, 'text' => 't', 'hash' => 'h', 'status' => $status, 'available_at' => now(), 'published_at' => now()]);
+            }
+        }
+        SourceState::query()->create(['source' => 'site', 'failures' => 2, 'succeeded_at' => now()->subMinutes(125)]);
+        SourceState::query()->create(['source' => 'telegram', 'succeeded_at' => now()->subMinutes(3)]);
+
+        $text = app(Messages::class)->statistics(app(Statistics::class)->collect(), CarbonImmutable::now());
+
+        $this->assertStringContainsString("Чатів з адресами: 2, адрес: 4\n  other — 1\n  Запоріжжя — 3\nНевідомий будинок: 2\n", $text);
+        $this->assertStringContainsString('Пости каналу: ⚠️ помилок 2, в черзі 2', $text);
+        $this->assertStringContainsString("⚠️ сайт Запоріжжяобленерго — 2 год 5 хв тому\n✅ канал ZOE_Alarm — 3 хв тому", $text);
     }
 
     public function test_statistics_screen_is_available_without_an_admin_id_to_nobody(): void
@@ -420,7 +456,7 @@ class BotTest extends TestCase
     {
         $this->fake();
         config(['telegram.rate_limit' => ['actions' => 3, 'seconds' => 30]]);
-        $this->freezeTime();
+        $this->freezeSecond();
         $handler = app(UpdateHandler::class);
         $warnings = fn () => Http::recorded(fn ($r) => str_contains($r['text'] ?? '', 'Забагато'))->count();
 
@@ -452,7 +488,7 @@ class BotTest extends TestCase
     {
         $this->fake();
         config(['telegram.rate_limit' => ['actions' => 1, 'seconds' => 30]]);
-        $this->freezeTime();
+        $this->freezeSecond();
         $handler = app(UpdateHandler::class);
 
         foreach (['help', 'settings', 'help'] as $data) {
@@ -506,7 +542,7 @@ class BotTest extends TestCase
     public function test_repeated_menu_presses_give_one_screen_and_leave_no_clutter(): void
     {
         $this->fake();
-        $this->freezeTime();
+        $this->freezeSecond();
         config(['telegram.rate_limit' => ['actions' => 3, 'seconds' => 30]]);
         Chat::query()->create(['telegram_id' => 5, 'type' => 'private'])->subscriptions()->create(['queue' => '1.1']);
         $handler = app(UpdateHandler::class);
@@ -538,7 +574,7 @@ class BotTest extends TestCase
     public function test_repeated_queue_presses_keep_the_choice(): void
     {
         $this->fake();
-        $this->freezeTime();
+        $this->freezeSecond();
         $handler = app(UpdateHandler::class);
         $queues = fn () => Chat::query()->sole()->subscriptions()->pluck('queue')->all();
 
@@ -567,7 +603,7 @@ class BotTest extends TestCase
     {
         Http::fakeSequence()->push(['ok' => false, 'error_code' => 500, 'description' => 'x'], 500)
             ->whenEmpty(Http::response(['ok' => true, 'result' => ['message_id' => 60]]));
-        $this->freezeTime();
+        $this->freezeSecond();
         $handler = app(UpdateHandler::class);
         rescue(fn () => $handler->handle($this->message('/start')), report: false);
         $handler->handle($this->message('/start'));
@@ -586,7 +622,7 @@ class BotTest extends TestCase
                 ? Http::response(['ok' => false, 'error_code' => 429, 'description' => 'Too Many', 'parameters' => ['retry_after' => 5]], 429)
                 : Http::response(['ok' => true, 'result' => ['message_id' => 60]]);
         });
-        $this->freezeTime();
+        $this->freezeSecond();
         $chat = Chat::query()->create(['telegram_id' => 5, 'type' => 'private', 'keyboard_version' => Keyboards::version(5, false)]);
         $chat->subscriptions()->create(['queue' => '1.1']);
         $handler = app(UpdateHandler::class);
@@ -614,7 +650,7 @@ class BotTest extends TestCase
     public function test_reply_is_dropped_when_telegram_asks_to_wait_too_long(): void
     {
         Http::fake(fn () => Http::response(['ok' => false, 'error_code' => 429, 'description' => 'Too Many', 'parameters' => ['retry_after' => 20]], 429));
-        $this->freezeTime();
+        $this->freezeSecond();
         $handler = app(UpdateHandler::class);
         $handler->handle($this->message('/start'));
         $this->assertTrue($handler->isWaiting());
